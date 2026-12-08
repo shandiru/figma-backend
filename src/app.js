@@ -11,6 +11,9 @@ const path = require('node:path');
 const app = express();
 app.set('trust proxy', 1);
 const memoryLogs = global._generationMemoryLogs || (global._generationMemoryLogs = []);
+// Keep dashboard reads fast. MongoDB can take several seconds to connect on a
+// cold instance, so serve the last known snapshot and refresh it in background.
+const logCache = global._generationLogCache || (global._generationLogCache = { items: [], refreshedAt: 0, refresh: null });
 const upsertMemoryLog = (entry) => {
   const i = memoryLogs.findIndex((x) => x._id === entry._id);
   if (i >= 0) memoryLogs[i] = { ...memoryLogs[i], ...entry };
@@ -60,24 +63,27 @@ async function status() {
 }
 
 async function recentLogs(limit = 25, includeOutput = true) {
-  const fallback = () => memoryLogs.slice(0, Math.min(limit, 100)).map((x) => (includeOutput ? x : { ...x, output: undefined }));
+  const max = Math.min(limit, 100);
   const merge = (items) => {
     const entries = new Map();
-    for (const entry of [...items, ...fallback()]) {
+    for (const entry of [...items, ...memoryLogs]) {
       const key = entry.runId || String(entry._id), previous = entries.get(key);
       if (!previous || new Date(entry.updatedAt || entry.createdAt) >= new Date(previous.updatedAt || previous.createdAt)) entries.set(key, entry);
     }
-    return [...entries.values()].sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt)).slice(0, Math.min(limit, 100));
+    return [...entries.values()].sort((a, b) => new Date(b.updatedAt || b.createdAt) - new Date(a.updatedAt || a.createdAt)).slice(0, max)
+      .map((x) => (includeOutput ? x : { ...x, output: undefined }));
   };
-  return Promise.race([
-    (async () => {
-      if (!(await connect())) return fallback();
-      const query = Generation.find({}, includeOutput ? undefined : '-output');
-      const items = await query.sort({ createdAt: -1 }).limit(Math.min(limit, 100)).lean();
-      return merge(items);
-    })().catch(() => fallback()),
-    timeout(2500, fallback())
-  ]);
+  if (dbEnabled() && !logCache.refresh && Date.now() - logCache.refreshedAt > 3000) {
+    logCache.refreshedAt = Date.now();
+    logCache.refresh = (async () => {
+      if (!(await connect())) return;
+      const items = await Generation.find({}, { output: 1, runId: 1, kind: 1, status: 1, stage: 1, stages: 1, ms: 1, error: 1, createdAt: 1, updatedAt: 1 })
+        .sort({ createdAt: -1 }).limit(100).lean();
+      logCache.items = items;
+    })().catch((error) => console.error('Dashboard log refresh failed:', error.message))
+      .finally(() => { logCache.refresh = null; });
+  }
+  return merge(logCache.items);
 }
 
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'dashboard.html')));
