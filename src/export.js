@@ -1,8 +1,10 @@
 const JSZip = require('jszip');
 const { compileCss, exportTheme } = require('./compile');
+const { MAX_HTML_CHARS } = require('./config');
 
 async function createArchive({ html, theme, assets = [] }, stage = () => {}) {
-  if (typeof html !== 'string' || !html.trim() || html.length > 350000) throw new Error('Export needs HTML under 350000 characters');
+  if (typeof html !== 'string' || !html.trim()) throw new Error('Export needs HTML');
+  if (html.length > MAX_HTML_CHARS) throw new Error(`Export HTML exceeds the ${MAX_HTML_CHARS.toLocaleString()} character limit`);
   if (!Array.isArray(assets) || assets.length > 500) throw new Error('Export supports up to 500 assets');
   const safeTheme = exportTheme(theme);
   const zip = new JSZip();
@@ -22,17 +24,19 @@ async function createArchive({ html, theme, assets = [] }, stage = () => {}) {
       zip.file(asset.path, asset.content);
     }
   }
-  stage('Compiling responsive Tailwind CSS');
+  stage('Compiling exact Tailwind CSS');
   const css = await compileCss(html, safeTheme);
-  // Export receives a complete page from the plugin, with local asset paths.
-  const page = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<style data-compiled>[\s\S]*?<\/style>/gi, '');
+  // Preserve the exact compiled preview CSS inline. This keeps index.html
+  // accurate even when it is opened directly from inside the downloaded ZIP.
+  // The separate stylesheet remains available after extraction.
+  const page = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
   if (!/<\/head>/i.test(page)) throw new Error('Export requires a complete HTML page');
   const output = page.replace(/<\/head>/i, '<link rel="stylesheet" href="assets/tailwind.css">\n</head>');
   zip.file('index.html', output);
   zip.file('assets/tailwind.css', css);
   zip.file('tailwind.config.js', 'module.exports = ' + JSON.stringify({ content: ['./index.html'], theme: { extend: safeTheme } }, null, 2) + ';\n');
   zip.file('input.css', '@tailwind base;\n@tailwind components;\n@tailwind utilities;\n');
-  zip.file('README.txt', 'Open index.html in your browser. Images are WebP and icons are SVG. CSS is compiled locally; Google Fonts need internet or a system fallback.\nBreakpoints: sm 640, md 768, lg 1024, xl 1280, 2xl 1536.\n');
+  zip.file('README.txt', 'Open index.html in your browser. Images are WebP and icons are SVG. CSS is compiled locally; Google Fonts need internet or a system fallback. The page preserves the selected Figma frame at its original size.\n');
   stage('Compressing HTML, CSS and assets into ZIP');
   return { buffer: await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), html: output };
 }
